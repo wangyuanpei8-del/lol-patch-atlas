@@ -16,6 +16,8 @@ ARCHIVE = ROOT / 'dist/patches.json'
 NAMES = ROOT / 'dist/names.json'
 DDRAGON = 'https://ddragon.leagueoflegends.com'
 STATE = ROOT / 'scripts/sources.json'
+GLOSSARY = ROOT / 'scripts/glossary.json'
+CDRAGON = 'https://raw.communitydragon.org/latest'
 ORIGIN = 'https://www.leagueoflegends.com'
 JST = ZoneInfo('Asia/Tokyo')
 cc = OpenCC('tw2sp')
@@ -30,31 +32,125 @@ def fetch_json(url):
         return json.loads(response.read())
 
 
-def sync_names():
-    """Refresh champion/item name -> image id maps from Data Dragon.
+def ddragon_data(version, locale, kind):
+    return fetch_json(f'{DDRAGON}/cdn/{version}/data/{locale}/{kind}.json')['data']
 
-    Names are taken from the zh_TW data and converted with the same OpenCC
-    profile as the patch notes, so they match the article text. Entries that
-    already exist (e.g. hand-added aliases) are kept unless Data Dragon has
-    the same name.
+
+def sync_names():
+    """Refresh champion/item name -> image id maps from Data Dragon (zh_CN).
+
+    Patch text is translated to mainland names (see GLOSSARY), so the keys are
+    the mainland champion name (title in zh_CN data) and item name. Old keys
+    are kept so earlier entries still find their portraits.
     """
     old = json.loads(NAMES.read_text()) if NAMES.exists() else {}
     try:
         version = fetch_json(f'{DDRAGON}/api/versions.json')[0]
-        champions = fetch_json(f'{DDRAGON}/cdn/{version}/data/zh_TW/champion.json')['data']
-        items = fetch_json(f'{DDRAGON}/cdn/{version}/data/zh_TW/item.json')['data']
+        champions = ddragon_data(version, 'zh_CN', 'champion')
+        items = ddragon_data(version, 'zh_CN', 'item')
     except Exception as error:  # keep the old table; portraits are optional
         print(f'::warning::Data Dragon unavailable, keeping old name table: {error}')
         return
-    champ = {cc.convert(c['name']): c['id'] for c in champions.values()}
+    champ = {}
+    for c in champions.values():
+        champ[c['title']] = c['id']   # e.g. 亚托克斯
+        champ[c['name']] = c['id']    # e.g. 暗裔剑魔
     item = {}
     # Prefer items sold in ARAM (map 12), then the lowest id.
     for key, data in sorted(items.items(), key=lambda kv: (not kv[1].get('maps', {}).get('12'), int(kv[0]))):
-        item.setdefault(cc.convert(data['name']), key)
+        item.setdefault(data['name'], key)
     names = dict(version=version,
                  champions={**old.get('champions', {}), **champ},
                  items={**old.get('items', {}), **item})
     NAMES.write_text(json.dumps(names, ensure_ascii=False, separators=(',', ':'), sort_keys=True))
+
+
+TERM = re.compile(r'^[\u4e00-\u9fff·：:！!？?（）()\'’ A-Za-z]{2,16}$')
+
+
+def build_glossary(version):
+    """Map Taiwan names (after OpenCC) to mainland names.
+
+    OpenCC only converts characters, so e.g. 泰坦的決意 becomes 泰坦的决意
+    while mainland players know it as 泰坦的坚决. The game's own string tables
+    exist for zh_TW and zh_CN with the same keys, which gives the official
+    mainland name for every champion, item, augment, rune and ability.
+    Data Dragon champion and item names take priority.
+    """
+    votes = {}
+    def vote(tw, cn, weight=1):
+        tw, cn = cc.convert(' '.join(tw.split())), ' '.join(cn.split())
+        if tw == cn or not TERM.match(tw) or not TERM.match(cn):
+            return
+        votes.setdefault(tw, {}).setdefault(cn, 0)
+        votes[tw][cn] += weight
+    tables = {}
+    for locale in ('zh_tw', 'zh_cn'):
+        table = fetch_json(f'{CDRAGON}/game/{locale}/data/menu/en_us/lol.stringtable.json')
+        tables[locale] = table.get('entries', table)
+    for key, tw in tables['zh_tw'].items():
+        cn = tables['zh_cn'].get(key)
+        if isinstance(tw, str) and isinstance(cn, str):
+            vote(tw, cn)
+    for kind in ('champion', 'item'):
+        tw_data, cn_data = (ddragon_data(version, loc, kind) for loc in ('zh_TW', 'zh_CN'))
+        for key, cn in cn_data.items():
+            tw = tw_data.get(key)
+            if not tw:
+                continue
+            if kind == 'champion':
+                vote(tw['name'], cn['title'], 1000)   # 厄萨斯 -> 亚托克斯
+            else:
+                vote(tw['name'], cn['name'], 1000)
+    terms = {}
+    for tw, options in votes.items():
+        ranked = sorted(options.items(), key=lambda kv: -kv[1])
+        if len(ranked) > 1 and ranked[0][1] == ranked[1][1]:
+            continue  # ambiguous, leave the Taiwan wording
+        terms[tw] = ranked[0][0]
+    return terms
+
+
+def load_glossary():
+    old = json.loads(GLOSSARY.read_text()) if GLOSSARY.exists() else {}
+    try:
+        version = fetch_json(f'{DDRAGON}/api/versions.json')[0]
+        if old.get('version') != version or not old.get('terms'):
+            terms = build_glossary(version)
+            if len(terms) < 100:
+                raise ValueError(f'only {len(terms)} terms found')
+            old = dict(version=version, terms=terms)
+            GLOSSARY.write_text(json.dumps(old, ensure_ascii=False, indent=0, sort_keys=True) + '\n')
+    except Exception as error:
+        print(f'::warning::Could not refresh mainland glossary, using saved copy: {error}')
+    return old.get('terms', {})
+
+
+def translator(terms):
+    if not terms:
+        return None
+    pattern = re.compile('|'.join(map(re.escape, sorted(terms, key=len, reverse=True))))
+    def convert(value):
+        if isinstance(value, str):
+            return pattern.sub(lambda m: terms[m[0]], value)
+        if isinstance(value, list):
+            return [convert(v) for v in value]
+        return value
+    return convert
+
+
+def localize(archive, terms):
+    """Translate entries that have not been translated yet."""
+    convert = translator(terms)
+    if not convert:
+        return
+    for p in archive:
+        if p.get('lang') == 'zh-CN':
+            continue
+        for field in ('headline', 'lead', 'intro', 'modes'):
+            if field in p:
+                p[field] = convert(p[field])
+        p['lang'] = 'zh-CN'
 
 
 def trim_revisions(archive):
@@ -187,6 +283,7 @@ def sync():
         state[url] = digest
     if failed and not parsed:
         raise RuntimeError('Every patch article failed to parse; the page layout may have changed')
+    localize(archive, load_glossary())
     archive = trim_revisions(archive)
     ARCHIVE.write_text(json.dumps(archive,ensure_ascii=False,separators=(',',':')))
     STATE.write_text(json.dumps(state,ensure_ascii=False,indent=2,sort_keys=True)+'\n')

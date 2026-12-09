@@ -20,6 +20,7 @@ GitHub Actions 每天在**日本时间 08:00 和 20:00** 检查拳头繁中官�
 | `dist/patches.json` | 公告档案与修订对照（可选 `picks` 字段手写每个模式的本期重点） |
 | `dist/names.json` | 英雄、装备中文名到头像图片的对照表，同步时从 Data Dragon 自动更新 |
 | `scripts/sync.py`、`scripts/sources.json` | 公告同步和去重记录 |
+| `scripts/glossary.json` | 台服译名 → 国服译名对照表，按游戏版本从 CommunityDragon 字符串表和 Data Dragon 自动生成 |
 | `.github/workflows/` | GitHub Actions 同步与发布 |
 
 在仓库根目录运行 `python -m http.server 8000 --directory dist`，然后打开 [localhost:8000](http://localhost:8000)。
